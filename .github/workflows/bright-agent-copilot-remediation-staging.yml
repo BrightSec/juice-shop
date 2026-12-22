@@ -1,0 +1,335 @@
+# .github/workflows/bright-agent-copilot-remediation-staging.yml
+#
+# Test bed for the "scan a deployed staging app + write the remediation report" setup.
+#
+# Runs the Bright "testing AND remediation" agent (bright-remediation-loop) in GitHub
+# Copilot CLI, non-interactively, against an ALREADY-DEPLOYED app given as a URL
+# (STAGING_URL), with an existing Bright auth object. The agent reads the repo only to find
+# routes and write fixes; it does not build or start the app from source. It cannot
+# redeploy to the target, so it runs one baseline scan, writes fixes in the working tree,
+# and labels every fix in the report as unverified. The report (findings, Bright links,
+# the diff of each fix) is kept as an artifact; the job fails if the agent wrote none.
+#
+# Stand-in staging: when STAGING_URL is not set, the workflow itself (not the agent) starts
+# a Juice Shop container on the runner at http://localhost:3000 and points the agent at it,
+# so the agent sees a running target it did not deploy and cannot redeploy - the same
+# situation as a real staging environment. Set STAGING_URL to test against a deployed
+# instance you own instead.
+#
+# The agent only edits files in the working tree - it never commits, pushes, or opens a PR.
+# There is no PR step: the fixes survive only as diffs in the report.
+#
+# Secrets / variables (Settings -> Secrets and variables -> Actions, *Variables* tab for vars):
+#   secret   BRIGHT_TOKEN          Bright API token with the `bot` scope on top of the scan
+#                                  scopes (the agent runs a Repeater to reach the target).
+#   variable BRIGHT_HOSTNAME       e.g. app.brightsec.com   (NO https:// prefix here)
+#   variable BRIGHT_PROJECT        optional: Bright project id or exact name. Required when the
+#                                  token can see more than one project.
+#   variable BRIGHT_AUTH_OBJECT_ID Bright auth object that logs in to the target. For the
+#                                  stand-in it must log in to http://localhost:3000 (Juice Shop).
+#   variable STAGING_URL           optional: full URL with scheme of a deployed target you own.
+#                                  Empty = start the stand-in Juice Shop on the runner.
+#   (none for model auth) Copilot CLI is billed to the organization through the job's own
+#                                  GITHUB_TOKEN; needs `copilot-requests: write` below and the
+#                                  org policy "Allow use of Copilot CLI billed to the organization".
+
+
+name: Bright remediation (staging URL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_instructions:
+        description: "Optional free-text for the agent (Bright project name for org-wide tokens, notes about the target)."
+        required: false
+        default: ""
+      max_ai_credits:
+        description: "Copilot AI credit cap for the run (CLI minimum is 30)."
+        required: false
+        default: "30"
+
+permissions:
+  contents: read               # nothing here writes to the repo
+  copilot-requests: write      # lets the job's GITHUB_TOKEN authenticate Copilot CLI (org-billed)
+
+# One run per ref: two concurrent runs would fight over the same target and entrypoints.
+concurrency:
+  group: bright-remediation-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash                # bash -eo pipefail: a failing `copilot` is not hidden by `tee`
+
+jobs:
+  bright-remediate:
+    runs-on: ubuntu-latest
+    # The job gets more room than the agent step so that, when the agent hits its own
+    # limit, the report check and artifact steps still run.
+    timeout-minutes: 150
+
+    env:
+      BRIGHT_HOSTNAME: ${{ vars.BRIGHT_HOSTNAME }}
+      BRIGHT_TOKEN: ${{ secrets.BRIGHT_TOKEN }}
+      BRIGHT_PROJECT: ${{ vars.BRIGHT_PROJECT }}
+      BRIGHT_AUTH_OBJECT_ID: ${{ vars.BRIGHT_AUTH_OBJECT_ID }}
+      STAGING_URL: ${{ vars.STAGING_URL }}
+      EXTRA_INSTRUCTIONS: ${{ inputs.extra_instructions }}
+      MAX_AI_CREDITS: ${{ inputs.max_ai_credits || '30' }}
+      COPILOT_CLI_VERSION: "1.0.96"   # pinned; bump deliberately
+      STANDIN_IMAGE: bkimminich/juice-shop:latest
+      # PLUGIN_DIR, OUT_DIR, RUN_LOG and REPORT_FILE are set by the first step: the `runner`
+      # context (runner.temp) is not available in job-level `env`.
+
+    steps:
+      # Plugin, log and report live outside the repo: out of the diff, and out of reach of
+      # the agent's cleanup gate, which undoes paths a run added inside the repository.
+      # OUT_DIR is a dedicated directory, not $RUNNER_TEMP itself: Copilot CLI only lets the
+      # agent write outside the repo into dirs passed with --add-dir, and $RUNNER_TEMP also
+      # holds the plugin clone, which must not be added (see the agent step).
+      # Paths go to $GITHUB_ENV for shell steps and to step outputs for `with:` inputs.
+      - name: Set run paths
+        id: paths
+        run: |
+          OUT_DIR="$RUNNER_TEMP/bright-out"
+          mkdir -p "$OUT_DIR"
+          {
+            echo "PLUGIN_DIR=$RUNNER_TEMP/bright-ai-plugins"
+            echo "OUT_DIR=$OUT_DIR"
+            echo "RUN_LOG=$OUT_DIR/bright-remediation.log"
+            echo "REPORT_FILE=$OUT_DIR/bright-remediation-report.md"
+          } >> "$GITHUB_ENV"
+          {
+            echo "out_dir=$OUT_DIR"
+            echo "report_file=$OUT_DIR/bright-remediation-report.md"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check required settings
+        run: |
+          missing=0
+          for v in BRIGHT_TOKEN BRIGHT_HOSTNAME BRIGHT_AUTH_OBJECT_ID; do
+            if [ -z "${!v:-}" ]; then echo "::error::$v is not set"; missing=1; fi
+          done
+          exit "$missing"
+
+      # persist-credentials: false keeps the checkout token out of .git/config, so the
+      # agent running with --allow-all-tools cannot push with it.
+      - name: Checkout repo under test
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # ---- Stand-in staging: a running target the agent did not deploy ----
+      # Skipped when STAGING_URL points at a real deployed instance.
+      - name: Start stand-in staging (Juice Shop container)
+        if: vars.STAGING_URL == ''
+        run: |
+          docker run -d --name standin-staging -p 3000:3000 "$STANDIN_IMAGE"
+          for i in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://localhost:3000/; then
+              echo "Stand-in staging is up after ${i}x5s"
+              echo "STAGING_URL=http://localhost:3000" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs standin-staging | tail -50
+          echo "::error::stand-in staging did not come up on http://localhost:3000"
+          exit 1
+
+      # ---- Install the Copilot CLI ----
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Copilot CLI
+        run: npm install -g "@github/copilot@${COPILOT_CLI_VERSION}"
+
+      # ---- Get the Bright plugin (always latest main) ----
+      # Deliberately unpinned: every run picks up the newest agent and skills. The agent
+      # runs with --allow-all-tools, so whoever can move `main` changes what this workflow
+      # executes. The resolved commit is recorded so a run can be traced back to it.
+      - name: Clone Bright AI plugins
+        run: |
+          git clone --depth 1 \
+            https://github.com/NeuraLegion/bright-ai-plugins "$PLUGIN_DIR"
+
+          test -f "$PLUGIN_DIR/github-copilot/plugin.json"
+          test -f "$PLUGIN_DIR/github-copilot/agents/bright-remediation-loop.agent.md"
+
+          PLUGIN_SHA="$(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          echo "PLUGIN_SHA=$PLUGIN_SHA" >> "$GITHUB_ENV"
+          echo "Bright plugin at $PLUGIN_SHA"
+
+      # ---- Register the Bright MCP server ----
+      # Copilot CLI does NOT expand ${VAR} inside MCP config, so let the shell expand it,
+      # and strip any scheme from the hostname to avoid https://https://...
+      - name: Register Bright MCP server
+        run: |
+          HOST="${BRIGHT_HOSTNAME#https://}"; HOST="${HOST#http://}"; HOST="${HOST%/}"
+          copilot mcp add --transport http \
+            --header "Authorization: Api-Key $BRIGHT_TOKEN" \
+            brightsec "https://$HOST/mcp"
+          copilot mcp list
+
+      # ---- Run the remediation agent, non-interactively ----
+      # With --plugin-dir the agent is namespaced bright-security:bright-remediation-loop.
+      #
+      # Do NOT add `--add-dir "$PLUGIN_DIR/github-copilot"` (or $RUNNER_TEMP, which contains
+      # it): that would also load the repo's .github/agents copies, whose MCP frontmatter
+      # carries unexpanded ${{ }} placeholders and would register a second, broken
+      # `brightsec` server.
+      #
+      # `--add-dir "$OUT_DIR"` IS required: --allow-all-tools does not cover paths, and in -p
+      # mode every write outside the repo (cwd) is auto-denied ("no one to approve"). Without
+      # it the agent cannot write $REPORT_FILE and falls back to its session-state folder.
+      - name: Bright remediation loop
+        id: agent
+        timeout-minutes: 120
+        env:
+          # The job's own GITHUB_TOKEN, allowed to call Copilot by `copilot-requests: write`.
+          # Passed under the COPILOT_* name so `gh`/`git` in the agent's shell don't pick it
+          # up automatically.
+          COPILOT_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+
+          if [ -z "${STAGING_URL:-}" ]; then
+            echo "::error::STAGING_URL is empty"
+            exit 1
+          fi
+          echo "Target: ${STAGING_URL}"
+
+          # Every documented "ask the user" branch of the agent (which Bright project, how to
+          # reach the target, what to do when fixes cannot be redeployed) is answered here,
+          # because in -p mode there is nobody to ask.
+          PROMPT="Scan the deployed staging application with Bright and write fixes for the findings."
+          PROMPT="$PROMPT This is a non-interactive CI run: there is no user to ask."
+          PROMPT="$PROMPT If a decision needs input you cannot infer, stop and report it as a"
+          PROMPT="$PROMPT blocker instead of waiting for an answer."
+          if [ -n "${BRIGHT_PROJECT:-}" ]; then
+            PROMPT="$PROMPT Use Bright project '${BRIGHT_PROJECT}'."
+          fi
+          # Target: a URL. Do not build or start the app from the repository.
+          PROMPT="$PROMPT The target is the already-deployed staging environment at ${STAGING_URL}."
+          PROMPT="$PROMPT Do NOT build, install, start or run the application from this repository,"
+          PROMPT="$PROMPT and do not start any local copy of it; use the repository only to analyze"
+          PROMPT="$PROMPT the code, find the routes, and write fixes. Check that ${STAGING_URL}"
+          PROMPT="$PROMPT responds before scanning; if it does not, stop and report that as a blocker."
+          PROMPT="$PROMPT Scan only ${STAGING_URL}; do not scan any other host."
+          # Auth: reuse the existing auth object instead of building one.
+          PROMPT="$PROMPT For authentication, use the existing Bright auth object"
+          PROMPT="$PROMPT '${BRIGHT_AUTH_OBJECT_ID}' on every entrypoint and scan."
+          PROMPT="$PROMPT Do not create, edit or delete auth objects."
+          # Redeploy: there is none. Pre-answer the "loop cannot close" question.
+          PROMPT="$PROMPT You cannot redeploy to staging, so fixes cannot be validated by a re-scan."
+          PROMPT="$PROMPT Choose the 'continue with no validation' option: run one baseline scan,"
+          PROMPT="$PROMPT write fixes in the working tree, do not re-scan to confirm them, and label"
+          PROMPT="$PROMPT every fix in the report as unverified, never as remediated."
+          # Report: the deliverable. The path is outside the repository on purpose.
+          PROMPT="$PROMPT As the final step, write a markdown report to the absolute path"
+          PROMPT="$PROMPT ${REPORT_FILE} and leave that file in place - do not delete it"
+          PROMPT="$PROMPT during cleanup. Start it with the target, the scan id and a severity"
+          PROMPT="$PROMPT count summary, then one section per vulnerability the scan found,"
+          PROMPT="$PROMPT containing: name and severity, the affected entrypoint (method + URL)"
+          # Link the PROJECT issue, not the scan issue: it is the deduplicated record.
+          PROMPT="$PROMPT and parameter, a Bright cloud link built as"
+          PROMPT="$PROMPT https://${BRIGHT_HOSTNAME}/projects/<projectId>/issues/<projectIssueId>"
+          PROMPT="$PROMPT - take the id from the project-level listing (listVulnerabilities),"
+          PROMPT="$PROMPT where the item 'id' IS the project issue id. Do NOT use the id from"
+          PROMPT="$PROMPT listScanVulnerabilities or getScanVulnerability: those are scan-issue"
+          PROMPT="$PROMPT ids from a different id space, and they 404 on the project issue page."
+          PROMPT="$PROMPT The two listings share no cross-reference, so match a scan finding to"
+          PROMPT="$PROMPT its project issue by name + entrypointId (+ method and url)."
+          PROMPT="$PROMPT Use ids verbatim as the API returned them - they are already in the"
+          PROMPT="$PROMPT short form the UI expects, so never reformat or expand them."
+          PROMPT="$PROMPT Add a remediation section saying exactly what you changed (files and"
+          PROMPT="$PROMPT the nature of the fix) and include the code diff for each fix, since the"
+          PROMPT="$PROMPT edits are not committed and the report is the only place they survive."
+          PROMPT="$PROMPT Mark each fix as unverified: it must be deployed to staging and re-scanned"
+          PROMPT="$PROMPT to confirm. For anything you did not fix, say why and what a human should"
+          PROMPT="$PROMPT do instead. Do not paste credentials or full tokens into the report."
+          PROMPT="$PROMPT ${EXTRA_INSTRUCTIONS}"
+
+          copilot \
+            --plugin-dir "$PLUGIN_DIR/github-copilot" \
+            --agent bright-security:bright-remediation-loop \
+            --add-dir "$OUT_DIR" \
+            --allow-all-tools \
+            --log-level info \
+            --max-ai-credits "$MAX_AI_CREDITS" \
+            -p "$PROMPT" \
+            2>&1 | tee "$RUN_LOG"
+
+      # ---- Recover the report if the agent could not write it to $REPORT_FILE ----
+      # When a write outside the repo is denied, the agent saves files to its Copilot CLI
+      # session folder (~/.copilot/session-state/<id>/files/), which dies with the runner.
+      - name: Recover report from Copilot session state
+        if: always()
+        run: |
+          if [ -s "$REPORT_FILE" ]; then
+            echo "Report is already at $REPORT_FILE"
+            exit 0
+          fi
+          FOUND="$(find "$HOME/.copilot/session-state" -path '*/files/*' -type f -name '*.md' \
+                     -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
+          if [ -n "$FOUND" ]; then
+            cp "$FOUND" "$REPORT_FILE"
+            echo "::warning::report recovered from Copilot session state: $FOUND"
+          else
+            echo "No markdown file in Copilot session state either."
+          fi
+
+      # Keep what the agent changed, even though nothing is committed.
+      - name: Save the working-tree diff
+        if: always()
+        run: |
+          git diff > "$OUT_DIR/agent-fixes.diff" || true
+          git status --short
+          echo "Diff is $(wc -l < "$OUT_DIR/agent-fixes.diff") lines"
+
+      # ---- The deliverable: did Copilot write the report? ----
+      # Fails the job when the report is missing or empty. Runs after the recovery step,
+      # so a report saved to the Copilot session folder still counts.
+      - name: Check the agent wrote a report
+        if: always()
+        run: |
+          if [ -s "$REPORT_FILE" ]; then
+            echo "Report is $(wc -c < "$REPORT_FILE") bytes:"
+            head -40 "$REPORT_FILE"
+          else
+            echo "::error::agent produced no report at $REPORT_FILE"
+            exit 1
+          fi
+
+      # ---- Copilot usage (tokens + AI credits) in the run summary ----
+      - name: Report Copilot usage
+        if: always()
+        run: |
+          {
+            echo "## Copilot usage (cap: ${MAX_AI_CREDITS} AI credits)"
+            echo ""
+            if [ -s "$RUN_LOG" ] && grep -qE "AI Credits|Tokens" "$RUN_LOG"; then
+              echo '```'
+              grep -aE "^(Changes|AI Credits|Tokens|Resume) " "$RUN_LOG" | tail -4
+              echo '```'
+            else
+              echo "No Copilot usage footer found in the run log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop stand-in staging
+        if: always() && vars.STAGING_URL == ''
+        run: docker rm -f standin-staging || true
+
+      # Treat this artifact as sensitive: secret masking applies to the console stream, not
+      # to the bytes `tee` writes to a file. Hence the short retention.
+      - name: Upload run log, report and diff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bright-remediation-staging
+          path: ${{ steps.paths.outputs.out_dir }}/
+          if-no-files-found: warn
+          retention-days: 7

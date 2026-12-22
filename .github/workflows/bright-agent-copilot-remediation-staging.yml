@@ -227,6 +227,18 @@ jobs:
           PROMPT="$PROMPT Choose the 'continue with no validation' option: run one baseline scan,"
           PROMPT="$PROMPT write fixes in the working tree, do not re-scan to confirm them, and label"
           PROMPT="$PROMPT every fix in the report as unverified, never as remediated."
+          # Quality over cost. Without this the agent cut discovery and the scan short "to
+          # conserve credits", skipped register-entrypoints and relied on the crawler alone.
+          PROMPT="$PROMPT Never trade the quality of discovery or of the scan for cost, time or"
+          PROMPT="$PROMPT credits. Do not stop, shorten or narrow a discovery or a scan to save"
+          PROMPT="$PROMPT credits: while a discovery or a scan runs on the Bright side it consumes"
+          PROMPT="$PROMPT none of your tokens, and waiting for it costs almost nothing, so let both"
+          PROMPT="$PROMPT run to completion within the step timeout."
+          PROMPT="$PROMPT Crawling alone is not enough. Load and follow the register-entrypoints"
+          PROMPT="$PROMPT skill: study the source code, its routers and controllers, to find every"
+          PROMPT="$PROMPT operation the crawler cannot reach (all HTTP methods, API routes, routes"
+          PROMPT="$PROMPT behind authentication) and register them; and use the code to adjust and"
+          PROMPT="$PROMPT fine-tune the parameter values of the entrypoints the crawler did find."
           # Report: the deliverable. The path is outside the repository on purpose.
           PROMPT="$PROMPT As the final step, write a markdown report to the absolute path"
           PROMPT="$PROMPT ${REPORT_FILE} and leave that file in place - do not delete it"
